@@ -62,9 +62,13 @@ def _load_dotenv(path: Path) -> None:
 _load_dotenv(_PROJECT_ROOT / ".env")
 
 from mcp.server.fastmcp import Context, FastMCP, Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from comfyui_mcp import config
 from comfyui_mcp.client import ComfyUIClient, ComfyUIError, ComfyUITimeoutError
+from comfyui_mcp.lora_meta import SafetensorsError, read_safetensors_metadata, summarize_lora_metadata
+from comfyui_mcp.progress import ProgressTracker
+from comfyui_mcp.templates import TemplateError, list_templates, render_template
 from comfyui_mcp.workflows import build_txt2img_graph
 
 # stdio servers must never write to stdout except for protocol frames -- log to stderr.
@@ -76,27 +80,40 @@ logger = logging.getLogger("comfyui_mcp")
 # Lifespan: one shared ComfyUIClient (one httpx connection pool) for the process
 # ---------------------------------------------------------------------------
 
+# A single client_id shared across prompt submissions from this server process.
+# ComfyUI uses this to tag jobs in extra_data; it doesn't need to be unique per
+# call, just stable enough to identify "this MCP server" as a submitter. Defined
+# before the lifespan so the websocket progress subscription reuses the same id
+# ComfyUI attributes our jobs to.
+_SERVER_CLIENT_ID = str(uuid.uuid4())
+
+
 @dataclass
 class AppContext:
     client: ComfyUIClient
+    progress: ProgressTracker
 
 
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     async with ComfyUIClient() as client:
-        yield AppContext(client=client)
+        tracker = ProgressTracker(client.base_url, _SERVER_CLIENT_ID)
+        tracker.start()
+        try:
+            yield AppContext(client=client, progress=tracker)
+        finally:
+            await tracker.stop()
 
 
 mcp = FastMCP("comfyui_mcp", lifespan=app_lifespan)
 
-# A single client_id shared across prompt submissions from this server process.
-# ComfyUI uses this to tag jobs in extra_data; it doesn't need to be unique per
-# call, just stable enough to identify "this MCP server" as a submitter.
-_SERVER_CLIENT_ID = str(uuid.uuid4())
-
 
 def _client(ctx: Context) -> ComfyUIClient:
     return ctx.request_context.lifespan_context.client
+
+
+def _progress(ctx: Context) -> ProgressTracker:
+    return ctx.request_context.lifespan_context.progress
 
 
 def _json(data: Any) -> str:
@@ -311,10 +328,27 @@ class QueuePromptInput(BaseModel):
         description=(
             "Full ComfyUI API-format node graph, e.g. exported from the ComfyUI "
             "web UI via 'Save (API Format)'. A dict mapping node id (string) to "
-            "{'class_type': str, 'inputs': {...}}."
+            "{'class_type': str, 'inputs': {...}}. A JSON string of the same "
+            "object is also accepted and parsed."
         ),
     )
     client_id: Optional[str] = Field(default=None, description="Client id to tag this job with. Defaults to this server's shared id if omitted.")
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def _coerce_prompt(cls, value: Any) -> Any:
+        """Accept a JSON string for `prompt`, not just a dict.
+
+        Some clients serialize nested tool arguments to strings when batching
+        several submits in one message; parsing defensively here turns what was
+        a validation failure into a successful submit.
+        """
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"prompt was a string but not valid JSON: {e}") from e
+        return value
     extra_data: Optional[dict[str, Any]] = Field(default=None, description="Extra metadata to attach to the job (advanced; usually leave unset).")
     number: Optional[float] = Field(default=None, description="Explicit queue priority number (advanced; usually leave unset).")
     front: bool = Field(default=False, description="If true, insert at the front of the queue instead of the back.")
@@ -876,6 +910,16 @@ class ViewImageInput(BaseModel):
     filename: str = Field(..., description="Filename as reported by comfyui_generate_image/comfyui_get_history outputs, or comfyui_upload_image.", min_length=1)
     subfolder: str = Field(default="", description="Subfolder, if any.")
     type: ImageUploadType = Field(default=ImageUploadType.OUTPUT, description="Which directory the file lives in.")
+    max_dim: Optional[int] = Field(
+        default=None,
+        description=(
+            "If set, downscale so the longest side is at most this many pixels "
+            "before returning -- a cheap thumbnail for QA. Omit for full resolution. "
+            "Requires Pillow; ignored with a note if it isn't installed."
+        ),
+        ge=16,
+        le=8192,
+    )
 
 
 @mcp.tool(
@@ -915,7 +959,37 @@ async def comfyui_view_image(params: ViewImageInput, ctx: Context) -> Image:
         return _json({"error": f"Failed to fetch image: {e}"})  # type: ignore[return-value]
 
     fmt = content_type.split("/")[-1] if "/" in content_type else "png"
+
+    if params.max_dim is not None:
+        data, fmt = _downscale_image(data, params.max_dim, fmt)
+
     return Image(data=data, format=fmt)
+
+
+def _downscale_image(data: bytes, max_dim: int, fmt: str) -> tuple[bytes, str]:
+    """Downscale image bytes so the longest side <= max_dim. No-op if Pillow is
+    missing or the image is already small enough; returns (bytes, format)."""
+    try:
+        import io
+
+        from PIL import Image as PILImage
+    except ImportError:
+        logger.warning("Pillow not installed; returning full-resolution image (max_dim ignored).")
+        return data, fmt
+
+    try:
+        with PILImage.open(io.BytesIO(data)) as img:
+            width, height = img.size
+            if max(width, height) <= max_dim:
+                return data, fmt
+            img.thumbnail((max_dim, max_dim), PILImage.LANCZOS)
+            # Re-encode as PNG (lossless, always supported); RGBA-safe.
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue(), "png"
+    except Exception as e:  # noqa: BLE001 -- never fail the fetch over a resize
+        logger.warning("Could not downscale image (%s); returning full resolution.", e)
+        return data, fmt
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1224,353 @@ async def comfyui_get_system_stats(ctx: Context) -> str:
     client = _client(ctx)
     result = await _run(client.get_system_stats(), "Failed to get system stats")
     return _json(result)
+
+
+# ---------------------------------------------------------------------------
+# Tool: comfyui_save_output  (bridge ComfyUI output -> mounted folder)
+# ---------------------------------------------------------------------------
+
+class SaveOutputInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    prompt_id: Optional[str] = Field(
+        default=None,
+        description="Save every output image of this finished job. Resolves the job's images via history. Provide this OR an explicit filename.",
+    )
+    filename: Optional[str] = Field(
+        default=None,
+        description="Explicit image filename to save (as reported in a job's outputs). Alternative to prompt_id.",
+    )
+    subfolder: str = Field(default="", description="Subfolder of the explicit filename, if any.")
+    type: ImageUploadType = Field(default=ImageUploadType.OUTPUT, description="Which ComfyUI directory the explicit file lives in.")
+    dest_dir: Optional[str] = Field(
+        default=None,
+        description="Destination directory. Defaults to COMFYUI_MOUNT_DIR (the folder mounted into the assistant's sandbox).",
+    )
+    dest_filename: Optional[str] = Field(
+        default=None,
+        description="Rename the saved file. Only valid when saving a single image; ignored for a multi-image prompt_id save.",
+    )
+    overwrite: bool = Field(default=False, description="Overwrite an existing file at the destination instead of auto-suffixing.")
+
+
+@mcp.tool(
+    name="comfyui_save_output",
+    annotations={
+        "title": "Copy a ComfyUI render into the mounted folder",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def comfyui_save_output(params: SaveOutputInput, ctx: Context) -> str:
+    """Copy a finished ComfyUI render out of ComfyUI into a folder the sandbox can reach.
+
+    ComfyUI writes generated images into its own output/ directory, which the
+    assistant's sandbox can't see. This fetches those bytes and writes them into
+    COMFYUI_MOUNT_DIR (the mounted folder), where the assistant can then present
+    them as file cards, post-process them, or caption them with real fonts.
+
+    Provide either prompt_id (saves all of that job's output images) or an
+    explicit filename/subfolder/type (saves that one image).
+
+    Args:
+        params (SaveOutputInput): prompt_id OR filename (+subfolder/type),
+            dest_dir, dest_filename, overwrite.
+
+    Returns:
+        str: JSON {"saved_paths": [str, ...], "dest_dir": str}, or {"error": str}.
+
+    Examples:
+        - Use when: a generation finished and you want to show/edit the image ->
+          comfyui_save_output(prompt_id="<id>").
+        - Don't use when: you only need to eyeball the image once -- comfyui_view_image
+          returns bytes inline without writing a file.
+    """
+    if not params.prompt_id and not params.filename:
+        return _json({"error": "Provide either prompt_id or filename -- nothing to save otherwise."})
+
+    client = _client(ctx)
+
+    # Resolve the list of image refs to save.
+    images: list[dict[str, str]]
+    if params.prompt_id:
+        result = await _run(client.get_history(prompt_id=params.prompt_id), "Failed to get history")
+        if isinstance(result, dict) and "error" in result and "prompt_id" not in result:
+            return _json(result)
+        entry = result.get(params.prompt_id) if isinstance(result, dict) else None
+        if not entry:
+            return _json({"error": f"No finished job with prompt_id {params.prompt_id} in history (still running, or wrong id?)."})
+        images = _extract_output_images(entry.get("outputs", {}))
+        if not images:
+            return _json({"error": f"Job {params.prompt_id} has no output images to save."})
+    else:
+        images = [{"filename": params.filename, "subfolder": params.subfolder, "type": params.type.value}]
+
+    # Resolve + validate the destination directory.
+    try:
+        dest_root = Path(params.dest_dir) if params.dest_dir else config.mount_dir()
+        dest_root = dest_root.expanduser().resolve()
+        dest_root.mkdir(parents=True, exist_ok=True)
+    except (OSError, config.ConfigError) as e:
+        return _json({"error": f"Destination directory unusable: {e}"})
+
+    if params.dest_filename and len(images) > 1:
+        return _json({"error": "dest_filename can't be used when saving multiple images (a prompt_id with a batch). Save one at a time to rename."})
+
+    saved: list[str] = []
+    for img in images:
+        try:
+            data, _ = await client.view_image(
+                filename=img["filename"], subfolder=img.get("subfolder", ""), image_type=img.get("type", "output")
+            )
+        except ComfyUIError as e:
+            return _json({"error": f"Failed to fetch {img['filename']} from ComfyUI: {e}", "saved_paths": saved})
+
+        out_name = params.dest_filename or img["filename"]
+        try:
+            target = config.resolve_within(dest_root, out_name)
+        except config.ConfigError as e:
+            return _json({"error": str(e), "saved_paths": saved})
+
+        if not params.overwrite:
+            target = _dedupe_path(target)
+        try:
+            target.write_bytes(data)
+        except OSError as e:
+            return _json({"error": f"Failed to write {target}: {e}", "saved_paths": saved})
+        saved.append(str(target))
+
+    return _json({"saved_paths": saved, "dest_dir": str(dest_root)})
+
+
+def _dedupe_path(path: Path) -> Path:
+    """Return `path`, or `path` with a numeric suffix if it already exists."""
+    if not path.exists():
+        return path
+    stem, suffix, parent = path.stem, path.suffix, path.parent
+    i = 1
+    while True:
+        candidate = parent / f"{stem}_{i}{suffix}"
+        if not candidate.exists():
+            return candidate
+        i += 1
+
+
+# ---------------------------------------------------------------------------
+# Tool: comfyui_get_lora_metadata
+# ---------------------------------------------------------------------------
+
+class GetLoraMetadataInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    lora_name: str = Field(
+        ...,
+        description="LoRA filename as reported by comfyui_list_models(folder='loras'), e.g. 'dickbutt.safetensors' or 'style/foo.safetensors'.",
+        min_length=1,
+    )
+
+
+@mcp.tool(
+    name="comfyui_get_lora_metadata",
+    annotations={
+        "title": "Read a LoRA's trigger words / training metadata",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def comfyui_get_lora_metadata(params: GetLoraMetadataInput, ctx: Context) -> str:
+    """Read a LoRA's embedded metadata (trigger words, base model, train resolution).
+
+    Parses the safetensors header off disk -- cheap, no model load -- so you can
+    stop guessing a LoRA's activation tokens or which base model it expects.
+    Requires COMFYUI_LORA_DIR (or COMFYUI_MODELS_DIR) to be configured so the
+    file can be located; ComfyUI's API exposes LoRA names but not their path.
+
+    Args:
+        params (GetLoraMetadataInput): lora_name.
+
+    Returns:
+        str: JSON {"lora_name": str, "trigger_words": [str, ...],
+        "base_model": str|null, "train_resolution": str|null, "raw": {...}},
+        or {"error": str} if the dir isn't configured or the file can't be read.
+
+    Examples:
+        - Use when: about to use a LoRA and you need its trigger word / sane
+          strength -> comfyui_get_lora_metadata(lora_name="...").
+    """
+    directory = config.lora_dir()
+    if directory is None:
+        return _json({"error": "COMFYUI_LORA_DIR (or COMFYUI_MODELS_DIR) is not set, so LoRA files can't be located on disk. Set it in the server's environment/.env."})
+
+    try:
+        path = config.resolve_within(directory.expanduser().resolve(), params.lora_name)
+    except config.ConfigError as e:
+        return _json({"error": str(e)})
+
+    try:
+        metadata = read_safetensors_metadata(path)
+    except SafetensorsError as e:
+        return _json({"error": str(e)})
+
+    summary = summarize_lora_metadata(metadata)
+    summary["lora_name"] = params.lora_name
+    return _json(summary)
+
+
+# ---------------------------------------------------------------------------
+# Tool: comfyui_list_templates
+# ---------------------------------------------------------------------------
+
+@mcp.tool(
+    name="comfyui_list_templates",
+    annotations={
+        "title": "List available ComfyUI workflow templates",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def comfyui_list_templates(ctx: Context) -> str:
+    """List server-side workflow templates and the slots each one accepts.
+
+    Templates are canonical API graphs stored server-side; comfyui_run_template
+    fills in only the slots. Use this to discover what's available and each
+    template's slot names/defaults before calling comfyui_run_template.
+
+    Returns:
+        str: JSON {"templates": [{"name": str, "description": str,
+        "slots": {slot: {default?, required?, description?}}}, ...]}.
+    """
+    return _json({"templates": list_templates()})
+
+
+# ---------------------------------------------------------------------------
+# Tool: comfyui_run_template
+# ---------------------------------------------------------------------------
+
+class RunTemplateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., description="Template name from comfyui_list_templates (e.g. 'txt2img').", min_length=1)
+    slots: dict[str, Any] = Field(default_factory=dict, description="Slot values to fill into the template. See comfyui_list_templates for each template's slots.")
+    wait: bool = Field(default=True, description="Block until the job finishes and return its outputs.")
+    timeout: int = Field(default=180, description="Max seconds to wait when wait=true.", ge=1, le=1800)
+
+    @field_validator("slots", mode="before")
+    @classmethod
+    def _coerce_slots(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"slots was a string but not valid JSON: {e}") from e
+        return value
+
+
+@mcp.tool(
+    name="comfyui_run_template",
+    annotations={
+        "title": "Run a named ComfyUI workflow template",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def comfyui_run_template(params: RunTemplateInput, ctx: Context) -> str:
+    """Submit a stored workflow template, filling in only its slots.
+
+    Avoids hand-retyping a large API graph (and the typos that come with it):
+    the graph lives server-side and you pass just the parts that change. Discover
+    templates and their slots with comfyui_list_templates.
+
+    Args:
+        params (RunTemplateInput): name, slots, wait, timeout.
+
+    Returns:
+        str: JSON. If wait=false: {"prompt_id": str, "number": float, "queued": true}.
+        If wait=true: {"prompt_id": str, "status": str, "outputs": {...}}.
+        On a bad template/slot: {"error": str}. Call comfyui_view_image or
+        comfyui_save_output on the outputs to see the images.
+    """
+    try:
+        graph = render_template(params.name, params.slots)
+    except TemplateError as e:
+        return _json({"error": str(e)})
+
+    client = _client(ctx)
+    try:
+        submitted = await client.post_prompt(graph, client_id=_SERVER_CLIENT_ID)
+    except ComfyUIError as e:
+        return _json({"error": f"Failed to queue template '{params.name}': {e}"})
+
+    prompt_id = submitted.get("prompt_id")
+    if submitted.get("node_errors"):
+        return _json({"error": "Graph validation failed", "node_errors": submitted["node_errors"], "prompt_id": prompt_id})
+
+    if not params.wait:
+        return _json({"prompt_id": prompt_id, "number": submitted.get("number"), "queued": True})
+
+    try:
+        entry = await client.wait_for_completion(prompt_id, timeout=params.timeout)
+    except ComfyUITimeoutError as e:
+        return _json({"error": str(e), "prompt_id": prompt_id})
+
+    status = entry.get("status", {})
+    return _json({"prompt_id": prompt_id, "status": status.get("status_str", "unknown"), "outputs": entry.get("outputs", {})})
+
+
+# ---------------------------------------------------------------------------
+# Tool: comfyui_get_progress
+# ---------------------------------------------------------------------------
+
+class GetProgressInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_id: str = Field(..., description="The prompt_id to report live progress for (from a wait=false submit).", min_length=1)
+
+
+@mcp.tool(
+    name="comfyui_get_progress",
+    annotations={
+        "title": "Get live progress / ETA for a running ComfyUI job",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def comfyui_get_progress(params: GetProgressInput, ctx: Context) -> str:
+    """Report how far along a running job is (current node, step, percent).
+
+    Fed by a background subscription to ComfyUI's websocket, so between a
+    wait=false submit and completion you can report an ETA instead of just
+    sleeping. Once a job leaves history/queue, or on an older ComfyUI that
+    doesn't emit progress, this returns status "unknown".
+
+    Args:
+        params (GetProgressInput): prompt_id.
+
+    Returns:
+        str: JSON {"prompt_id": str, "status": str, "node": str|null,
+        "step": int|null, "total": int|null, "percent": float|null,
+        "ws_connected": bool}. status is unknown/pending/running/finished/error.
+    """
+    tracker = _progress(ctx)
+    state = tracker.get(params.prompt_id)
+    if state is None:
+        return _json({
+            "prompt_id": params.prompt_id,
+            "status": "unknown",
+            "node": None, "step": None, "total": None, "percent": None,
+            "ws_connected": tracker.connected,
+        })
+    return _json({**state, "ws_connected": tracker.connected})
 
 
 if __name__ == "__main__":

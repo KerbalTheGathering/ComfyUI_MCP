@@ -1,0 +1,59 @@
+{
+  "description": "Standard checkpoint -> CLIP encode x2 -> empty latent -> KSampler -> VAE decode -> save. The same graph comfyui_generate_image builds, exposed as an editable template.",
+  "slots": {
+    "checkpoint": {"required": true, "description": "Checkpoint filename, e.g. 'v1-5-pruned-emaonly.safetensors'."},
+    "positive_prompt": {"required": true, "description": "Positive text prompt."},
+    "negative_prompt": {"default": "", "description": "Negative text prompt."},
+    "width": {"default": 512, "description": "Image width in pixels."},
+    "height": {"default": 512, "description": "Image height in pixels."},
+    "steps": {"default": 20, "description": "Sampling steps."},
+    "cfg": {"default": 8.0, "description": "CFG scale."},
+    "sampler_name": {"default": "euler", "description": "Sampler name."},
+    "scheduler": {"default": "normal", "description": "Scheduler name."},
+    "seed": {"default": 0, "description": "Seed (int). Pass an explicit value for reproducibility."},
+    "batch_size": {"default": 1, "description": "Images per job."},
+    "denoise": {"default": 1.0, "description": "Denoise strength (1.0 = full)."},
+    "filename_prefix": {"default": "ComfyUI", "description": "Saved output filename prefix."}
+  },
+  "graph": {
+    "3": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": "{{seed}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "sampler_name": "{{sampler_name}}",
+        "scheduler": "{{scheduler}}",
+        "denoise": "{{denoise}}",
+        "model": ["4", 0],
+        "positive": ["6", 0],
+        "negative": ["7", 0],
+        "latent_image": ["5", 0]
+      }
+    },
+    "4": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {"ckpt_name": "{{checkpoint}}"}
+    },
+    "5": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {"width": "{{width}}", "height": "{{height}}", "batch_size": "{{batch_size}}"}
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {"text": "{{positive_prompt}}", "clip": ["4", 1]}
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {"text": "{{negative_prompt}}", "clip": ["4", 1]}
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {"samples": ["3", 0], "vae": ["4", 2]}
+    },
+    "9": {
+      "class_type": "SaveImage",
+      "inputs": {"filename_prefix": "{{filename_prefix}}", "images": ["8", 0]}
+    }
+  }
+}
