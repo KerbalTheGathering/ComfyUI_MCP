@@ -1,0 +1,17 @@
+[project]
+name = "comfyui-mcp"
+version = "0.1.0"
+description = "MCP server exposing ComfyUI's HTTP API as tools"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.28.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["comfyui_mcp"]
