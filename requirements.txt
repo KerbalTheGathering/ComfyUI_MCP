@@ -1,3 +1,7 @@
 mcp>=1.28.0
 httpx>=0.27.0
 pydantic>=2.7.0
+# Live progress via ComfyUI's /ws websocket (comfyui_get_progress).
+websockets>=12.0
+# Thumbnail downscaling in comfyui_view_image(max_dim=...).
+Pillow>=10.0.0

@@ -7,6 +7,8 @@ dependencies = [
     "mcp>=1.28.0",
     "httpx>=0.27.0",
     "pydantic>=2.7.0",
+    "websockets>=12.0",
+    "Pillow>=10.0.0",
 ]
 
 [build-system]
@@ -15,3 +17,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["comfyui_mcp"]
+
+[tool.setuptools.package-data]
+comfyui_mcp = ["templates/*.json"]
